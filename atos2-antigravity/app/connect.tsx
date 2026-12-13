@@ -136,6 +136,7 @@ export default function ConnectScreen() {
   // Estados de Conexão Rápida / Zero Fricção para Visitantes
   const [guestName, setGuestName] = useState('');
   const [guestLoading, setGuestLoading] = useState(false);
+  const [guestMenuLoading, setGuestMenuLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [selectedLanguage, setSelectedLanguage] = useState<string>(detectVisitorLanguage);
 
@@ -241,8 +242,12 @@ export default function ConnectScreen() {
     });
   };
 
-  const handleQuickGuestConnect = async () => {
-    setGuestLoading(true);
+  const handleQuickGuestConnect = async (destination: 'chat' | 'menu' = 'chat') => {
+    if (destination === 'menu') {
+      setGuestMenuLoading(true);
+    } else {
+      setGuestLoading(true);
+    }
     try {
       await signInAsGuest(guestName.trim() || 'Visitante', selectedLanguage);
       await setAppLanguage(selectedLanguage as any);
@@ -258,19 +263,45 @@ export default function ConnectScreen() {
           },
         });
       } else if (userId) {
-        router.replace({
-          pathname: '/chat/[id]',
-          params: {
-            id: userId,
-            name: recipient?.name || 'Contato',
-          },
-        });
+        if (destination === 'menu') {
+          router.replace({
+            pathname: '/(tabs)/products',
+            params: {
+              sellerId: userId,
+              sellerName: recipient?.name || 'Estabelecimento',
+            },
+          });
+        } else {
+          router.replace({
+            pathname: '/chat/[id]',
+            params: {
+              id: userId,
+              name: recipient?.name || 'Contato',
+            },
+          });
+        }
       }
     } catch (e: any) {
-      Alert.alert('Erro ao Conectar', e.message || 'Falha ao iniciar conversa rápida.');
+      Alert.alert('Erro ao Conectar', e.message || 'Falha ao iniciar conexão rápida.');
     } finally {
       setGuestLoading(false);
+      setGuestMenuLoading(false);
     }
+  };
+
+  const handleOpenSellerMenu = () => {
+    if (!userId) return;
+    if (!currentUser) {
+      handleQuickGuestConnect('menu');
+      return;
+    }
+    router.replace({
+      pathname: '/(tabs)/products',
+      params: {
+        sellerId: userId,
+        sellerName: recipient?.name || 'Estabelecimento',
+      },
+    });
   };
 
   const handleGoogleConnect = async () => {
@@ -404,7 +435,12 @@ export default function ConnectScreen() {
         <View style={{ width: 40 }} />
       </View>
 
-      <View style={styles.content}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={styles.content}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
         {loading ? (
           <View style={styles.loadingBox}>
             <ActivityIndicator size="large" color={Colors.secondary} />
@@ -533,7 +569,7 @@ export default function ConnectScreen() {
 
                 <TouchableOpacity
                   style={[styles.actionBtnPrimary, { backgroundColor: '#0284C7', marginTop: 8 }]}
-                  onPress={handleQuickGuestConnect}
+                  onPress={() => handleQuickGuestConnect('chat')}
                   disabled={guestLoading || googleLoading}
                   activeOpacity={0.85}
                 >
@@ -680,20 +716,39 @@ export default function ConnectScreen() {
                   maxLength={40}
                 />
 
-                {/* Botão Conectar com 1 Clique */}
+                {/* Botão Abrir MENU Direto (1 Clique) */}
+                <TouchableOpacity
+                  style={[styles.actionBtnPrimary, { backgroundColor: '#F59E0B' }]}
+                  onPress={() => handleQuickGuestConnect('menu')}
+                  disabled={guestLoading || guestMenuLoading || googleLoading}
+                  activeOpacity={0.85}
+                >
+                  {guestMenuLoading ? (
+                    <ActivityIndicator color="#041527" />
+                  ) : (
+                    <>
+                      <Feather name="book-open" size={20} color="#041527" />
+                      <Text style={[styles.actionBtnText, { color: '#041527', fontWeight: '800' }]}>
+                        📖 Ver MENU (Cardápio / Produtos)
+                      </Text>
+                    </>
+                  )}
+                </TouchableOpacity>
+
+                {/* Botão Iniciar Chat com 1 Clique */}
                 <TouchableOpacity
                   style={[styles.actionBtnPrimary, { backgroundColor: Colors.secondary }]}
-                  onPress={handleQuickGuestConnect}
-                  disabled={guestLoading || googleLoading}
+                  onPress={() => handleQuickGuestConnect('chat')}
+                  disabled={guestLoading || guestMenuLoading || googleLoading}
                   activeOpacity={0.85}
                 >
                   {guestLoading ? (
                     <ActivityIndicator color="#041527" />
                   ) : (
                     <>
-                      <Feather name="zap" size={20} color="#041527" />
+                      <Feather name="message-circle" size={20} color="#041527" />
                       <Text style={[styles.actionBtnText, { color: '#041527', fontWeight: '800' }]}>
-                        ⚡ Iniciar Conversa com 1 Clique
+                        ⚡ Iniciar Chat com 1 Clique
                       </Text>
                     </>
                   )}
@@ -718,6 +773,16 @@ export default function ConnectScreen() {
             ) : (
               <View style={{ width: '100%', alignItems: 'center' }}>
                 <Text style={styles.sectionTitle}>Conectado como {currentUser.name}</Text>
+
+                <TouchableOpacity
+                  style={[styles.actionBtnPrimary, { backgroundColor: '#F59E0B' }]}
+                  onPress={handleOpenSellerMenu}
+                >
+                  <Feather name="book-open" size={20} color="#041527" />
+                  <Text style={[styles.actionBtnText, { color: '#041527', fontWeight: '800' }]}>
+                    📖 Abrir MENU (Cardápio / Produtos)
+                  </Text>
+                </TouchableOpacity>
 
                 <TouchableOpacity
                   style={[styles.actionBtnPrimary, { backgroundColor: Colors.secondary }]}
@@ -752,7 +817,7 @@ export default function ConnectScreen() {
             )}
           </View>
         )}
-      </View>
+      </ScrollView>
     </SafeAreaView>
   );
 }
@@ -785,10 +850,11 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   content: {
-    flex: 1,
+    flexGrow: 1,
     justifyContent: 'center',
     alignItems: 'center',
     padding: Spacing.lg,
+    paddingBottom: Spacing.xxl,
   },
   loadingBox: {
     alignItems: 'center',

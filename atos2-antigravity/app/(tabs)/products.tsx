@@ -361,12 +361,34 @@ function MarketplaceScreenInner() {
 
   // Create modal
   const [createModal, setCreateModal] = useState(false);
+  const [createTab, setCreateTab] = useState<'single' | 'bulk'>('single');
   const [newProdName, setNewProdName] = useState('');
   const [newProdPrice, setNewProdPrice] = useState('');
   const [newProdDesc, setNewProdDesc] = useState('');
   const [newProdCat, setNewProdCat] = useState('');
   const [newProdImage, setNewProdImage] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
+
+  // Cadastro em lote de vários itens no MENU
+  interface BulkRow {
+    id: string;
+    name: string;
+    price: string;
+    category: string;
+    description: string;
+  }
+  const makeEmptyRow = (idx = 0): BulkRow => ({
+    id: `row_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+    name: '',
+    price: '',
+    category: '',
+    description: '',
+  });
+  const [bulkDefaultCat, setBulkDefaultCat] = useState('Pratos Principais');
+  const [bulkRows, setBulkRows] = useState<BulkRow[]>(() => [makeEmptyRow(1), makeEmptyRow(2), makeEmptyRow(3)]);
+  const [bulkPasteVisible, setBulkPasteVisible] = useState(false);
+  const [bulkPasteText, setBulkPasteText] = useState('');
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
 
 
   // Tradução automática em tempo real (em lote paralelo ultrarrápido < 0.5s) para o idioma do visitante
@@ -544,6 +566,174 @@ function MarketplaceScreenInner() {
     }
   };
 
+  // ─── Cadastro rápido em lote (Vários Itens no MENU) ──────────────────────────
+  const normalizePriceString = (raw: string): number => {
+    let clean = raw.replace(/R\$|\s/gi, '').trim();
+    if (clean.includes(',') && clean.includes('.')) {
+      clean = clean.replace(/\./g, '').replace(',', '.');
+    } else if (clean.includes(',')) {
+      clean = clean.replace(',', '.');
+    }
+    return parseFloat(clean);
+  };
+
+  const handleParseBulkText = () => {
+    const lines = bulkPasteText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    if (lines.length === 0) {
+      return Alert.alert('Atenção', 'Cole pelo menos uma linha com nome e preço.');
+    }
+
+    const parsed: BulkRow[] = [];
+    lines.forEach((line, idx) => {
+      // Suporta: "Item | 25.00 | Categoria | Descrição" ou ";" ou TAB (Excel)
+      if (line.includes('|') || line.includes(';') || line.includes('\t')) {
+        const sep = line.includes('|') ? '|' : line.includes('\t') ? '\t' : ';';
+        const parts = line.split(sep).map((p) => p.trim());
+        const name = parts[0] || '';
+        const priceNum = normalizePriceString(parts[1] || '');
+        const category = parts[2] || '';
+        const description = parts[3] || '';
+        if (name) {
+          parsed.push({
+            id: `imp_${Date.now()}_${idx}`,
+            name,
+            price: !isNaN(priceNum) ? priceNum.toFixed(2) : (parts[1] || '').replace(/[^\d.,]/g, ''),
+            category,
+            description,
+          });
+        }
+        return;
+      }
+
+      // Suporta: "Caipirinha de Limão - R$ 28,00" ou "Moqueca Baiana 89,90"
+      const match = line.match(/^(.+?)[\s\-–:]+(?:R\$\s*)?(\d{1,6}(?:[.,]\d{1,2})?)\s*$/i);
+      if (match) {
+        const name = match[1].replace(/[\-–:\s]+$/, '').trim();
+        const priceNum = normalizePriceString(match[2]);
+        if (name) {
+          parsed.push({
+            id: `imp_${Date.now()}_${idx}`,
+            name,
+            price: !isNaN(priceNum) ? priceNum.toFixed(2) : match[2],
+            category: '',
+            description: '',
+          });
+        }
+        return;
+      }
+
+      // Fallback: linha só com o nome (usuário completa o valor na lista)
+      parsed.push({
+        id: `imp_${Date.now()}_${idx}`,
+        name: line,
+        price: '',
+        category: '',
+        description: '',
+      });
+    });
+
+    if (parsed.length === 0) {
+      return Alert.alert('Aviso', 'Não foi possível identificar itens no texto colado.');
+    }
+
+    const existingFilled = bulkRows.filter((r) => r.name.trim() || r.price.trim());
+    setBulkRows([...existingFilled, ...parsed]);
+    setBulkPasteText('');
+    setBulkPasteVisible(false);
+    Alert.alert('Lista Importada!', `${parsed.length} itens adicionados para conferência. Toque em "Publicar Tudo" para salvar.`);
+  };
+
+  const updateBulkRow = (rowId: string, field: keyof BulkRow, value: string) => {
+    setBulkRows((prev) => prev.map((r) => (r.id === rowId ? { ...r, [field]: value } : r)));
+  };
+
+  const removeBulkRow = (rowId: string) => {
+    setBulkRows((prev) => {
+      const filtered = prev.filter((r) => r.id !== rowId);
+      return filtered.length > 0 ? filtered : [makeEmptyRow(1)];
+    });
+  };
+
+  const addBulkRows = (count: number) => {
+    setBulkRows((prev) => [
+      ...prev,
+      ...Array.from({ length: count }, (_, i) => makeEmptyRow(prev.length + i + 1)),
+    ]);
+  };
+
+  const handleCreateBulkProducts = async () => {
+    const activeRows = bulkRows.filter((r) => r.name.trim() || r.price.trim());
+    if (activeRows.length === 0) {
+      return Alert.alert('Atenção', 'Preencha pelo menos 1 item com Nome e Valor.');
+    }
+
+    for (let i = 0; i < activeRows.length; i++) {
+      const r = activeRows[i];
+      if (!r.name.trim()) {
+        return Alert.alert('Atenção', `Falta o nome do item #${i + 1}.`);
+      }
+      const pNum = normalizePriceString(r.price);
+      if (isNaN(pNum) || pNum < 0) {
+        return Alert.alert('Atenção', `Informe um valor válido para "${r.name}".`);
+      }
+    }
+
+    setIsCreating(true);
+    setBulkProgress({ done: 0, total: activeRows.length });
+
+    const failedRows: BulkRow[] = [];
+    let successCount = 0;
+    const BATCH_SIZE = 3;
+
+    try {
+      for (let i = 0; i < activeRows.length; i += BATCH_SIZE) {
+        const batch = activeRows.slice(i, i + BATCH_SIZE);
+        const results = await Promise.allSettled(
+          batch.map((r) =>
+            api.post('/products', {
+              name: r.name.trim(),
+              price: normalizePriceString(r.price),
+              category: (r.category.trim() || bulkDefaultCat.trim() || 'Gerais'),
+              description: r.description.trim() || undefined,
+            })
+          )
+        );
+
+        results.forEach((res, idx) => {
+          if (res.status === 'fulfilled') {
+            successCount++;
+          } else {
+            failedRows.push(batch[idx]);
+          }
+        });
+
+        setBulkProgress({ done: Math.min(i + batch.length, activeRows.length), total: activeRows.length });
+      }
+
+      loadMarketplace();
+      if (mode === 'meus') loadMyProducts();
+
+      if (failedRows.length === 0) {
+        Alert.alert('Cardápio Publicado! 🎉', `${successCount} itens adicionados ao seu MENU com sucesso!`);
+        setBulkRows([makeEmptyRow(1), makeEmptyRow(2), makeEmptyRow(3)]);
+        setCreateModal(false);
+      } else {
+        setBulkRows(failedRows);
+        Alert.alert(
+          'Publicação Parcial',
+          `${successCount} itens foram salvos, mas ${failedRows.length} falharam. Eles permaneceram na lista para você tentar novamente.`
+        );
+      }
+    } finally {
+      setIsCreating(false);
+      setBulkProgress(null);
+    }
+  };
+
   const handleDeleteProduct = (productId: string, productName: string) => {
     Alert.alert(
       'Excluir Anúncio',
@@ -716,13 +906,34 @@ function MarketplaceScreenInner() {
   return (
     <View style={styles.container}>
 
-      {/* Banner de MENU do Estabelecimento (quando vindo do chat) */}
+      {/* Banner de MENU do Estabelecimento (quando vindo do chat ou QR Code) */}
       {sellerFilter && (
         <View style={styles.sellerFilterBanner}>
           <Feather name="book-open" size={14} color={Colors.primary} />
           <Text style={styles.sellerFilterText} numberOfLines={1}>
             MENU • <Text style={{ fontWeight: '800' }}>{sellerFilter.name}</Text>
           </Text>
+          <TouchableOpacity
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              backgroundColor: Colors.primary,
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 14,
+              marginRight: 6,
+            }}
+            onPress={() => {
+              router.push({
+                pathname: '/chat/[id]',
+                params: { id: sellerFilter.id, name: sellerFilter.name },
+              });
+            }}
+          >
+            <Feather name="message-circle" size={12} color="#fff" />
+            <Text style={{ color: '#fff', fontSize: 11, fontWeight: '700' }}>Chat</Text>
+          </TouchableOpacity>
           <TouchableOpacity
             onPress={() => { setSellerFilter(null); router.setParams({ sellerId: undefined, sellerName: undefined }); }}
             hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
@@ -998,95 +1209,315 @@ function MarketplaceScreenInner() {
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* Create — 3 slots de imagem */}
+      {/* Create — 1 Item ou Vários Itens em Lote */}
       <Modal visible={createModal} animationType="slide" transparent>
         <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={styles.modalOverlay}>
           <View style={[styles.modalContent, { maxHeight: '94%' }]}>
-            <Text style={styles.modalTitle}>Anunciar Produto</Text>
-            <ScrollView showsVerticalScrollIndicator={false}>
+            <Text style={styles.modalTitle}>Adicionar ao MENU</Text>
 
-              {/* Slot único de Foto do Produto */}
-              <Text style={styles.photoSlotsLabel}>Foto do Produto (1 imagem)</Text>
-              <View style={{ alignItems: 'center', marginBottom: 14 }}>
-                {newProdImage ? (
-                  <View style={{ width: '100%', height: 180, borderRadius: 12, overflow: 'hidden', position: 'relative', borderWidth: 1, borderColor: Colors.light.border }}>
-                    <Image source={{ uri: newProdImage }} style={{ width: '100%', height: '100%' }} resizeMode="cover" />
-                    <TouchableOpacity
-                      style={{
-                        position: 'absolute',
-                        top: 8,
-                        right: 8,
-                        backgroundColor: 'rgba(239, 68, 68, 0.85)',
-                        width: 32,
-                        height: 32,
-                        borderRadius: 16,
-                        justifyContent: 'center',
-                        alignItems: 'center',
-                      }}
-                      onPress={handleRemoveImage}
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    >
-                      <Feather name="trash-2" size={16} color="#fff" />
-                    </TouchableOpacity>
-                  </View>
-                ) : (
-                  <TouchableOpacity
-                    style={{
-                      width: '100%',
-                      height: 130,
-                      borderRadius: 12,
-                      borderWidth: 2,
-                      borderColor: Colors.light.border,
-                      borderStyle: 'dashed',
-                      backgroundColor: Colors.light.surfaceLight,
-                      justifyContent: 'center',
-                      alignItems: 'center',
-                      gap: 6,
-                    }}
-                    onPress={handlePickImage}
-                    activeOpacity={0.7}
-                  >
-                    <View style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: Colors.primary + '15', justifyContent: 'center', alignItems: 'center' }}>
-                      <Feather name="camera" size={22} color={Colors.primary} />
-                    </View>
-                    <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.primary }}>
-                      Adicionar Foto do Produto
-                    </Text>
-                    <Text style={{ fontSize: 11, color: Colors.light.textMuted }}>
-                      Toque para escolher da galeria
-                    </Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-
-              <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text, marginBottom: 4 }}>
-                Nome do Produto * (Nome comercial — não será traduzido)
-              </Text>
-              <TextInput style={styles.inputModal} placeholder="ex: Pastel de Belém, Caipirinha..." placeholderTextColor={Colors.light.textMuted} value={newProdName} onChangeText={setNewProdName} />
-
-              <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text, marginBottom: 4 }}>
-                Grupo * (Será traduzido para o idioma do visitante)
-              </Text>
-              <TextInput style={styles.inputModal} placeholder="ex: Alimentação, Bebidas, Turismo, Serviços..." placeholderTextColor={Colors.light.textMuted} value={newProdCat} onChangeText={setNewProdCat} />
-
-              <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text, marginBottom: 4 }}>
-                Subgrupo * (Será traduzido para o idioma do visitante)
-              </Text>
-              <TextInput style={styles.inputModal} placeholder="ex: Lanches Rápidos, Bebidas Típicas..." placeholderTextColor={Colors.light.textMuted} value={newProdDesc} onChangeText={setNewProdDesc} />
-
-              <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text, marginBottom: 4 }}>
-                Valor * (Será formatado e traduzido para a moeda do visitante)
-              </Text>
-              <TextInput style={styles.inputModal} placeholder="ex: 25.00" placeholderTextColor={Colors.light.textMuted} keyboardType="numeric" value={newProdPrice} onChangeText={setNewProdPrice} />
-            </ScrollView>
-            <View style={styles.modalActions}>
-              <TouchableOpacity style={styles.modalBtnCancel} onPress={() => setCreateModal(false)}>
-                <Text style={styles.modalBtnText}>Cancelar</Text>
+            {/* Seletor: 1 Item vs Vários Itens */}
+            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
+              <TouchableOpacity
+                style={[
+                  styles.modeBtn,
+                  { paddingVertical: 8 },
+                  createTab === 'single' && styles.modeBtnActive,
+                ]}
+                onPress={() => setCreateTab('single')}
+                disabled={isCreating}
+              >
+                <Feather name="plus-circle" size={14} color={createTab === 'single' ? '#fff' : Colors.primary} />
+                <Text style={[styles.modeBtnText, { fontSize: 12 }, createTab === 'single' && styles.modeBtnTextActive]}>
+                  1 Item (com foto)
+                </Text>
               </TouchableOpacity>
-              <TouchableOpacity style={styles.modalBtnSubmit} onPress={handleCreateProduct}>
-                {isCreating ? <ActivityIndicator color="#fff" /> : <Text style={styles.modalBtnSubmitText}>Publicar</Text>}
+              <TouchableOpacity
+                style={[
+                  styles.modeBtn,
+                  { paddingVertical: 8, borderColor: '#D97706' },
+                  createTab === 'bulk' && { backgroundColor: '#D97706', borderColor: '#D97706' },
+                ]}
+                onPress={() => setCreateTab('bulk')}
+                disabled={isCreating}
+              >
+                <Feather name="layers" size={14} color={createTab === 'bulk' ? '#fff' : '#B45309'} />
+                <Text style={[styles.modeBtnText, { fontSize: 12, color: createTab === 'bulk' ? '#fff' : '#B45309' }]}>
+                  ⚡ Vários Itens
+                </Text>
               </TouchableOpacity>
             </View>
+
+            {createTab === 'single' ? (
+              <>
+                <ScrollView showsVerticalScrollIndicator={false}>
+                  {/* Slot único de Foto do Produto */}
+                  <Text style={styles.photoSlotsLabel}>Foto do Produto (1 imagem)</Text>
+                  <View style={{ alignItems: 'center', marginBottom: 14 }}>
+                    {newProdImage ? (
+                      <View style={{ width: '100%', height: 180, borderRadius: 12, overflow: 'hidden', position: 'relative', borderWidth: 1, borderColor: Colors.light.border }}>
+                        <Image source={{ uri: newProdImage }} style={{ width: '100%', height: '100%' }} resizeMode="cover" />
+                        <TouchableOpacity
+                          style={{
+                            position: 'absolute',
+                            top: 8,
+                            right: 8,
+                            backgroundColor: 'rgba(239, 68, 68, 0.85)',
+                            width: 32,
+                            height: 32,
+                            borderRadius: 16,
+                            justifyContent: 'center',
+                            alignItems: 'center',
+                          }}
+                          onPress={handleRemoveImage}
+                          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        >
+                          <Feather name="trash-2" size={16} color="#fff" />
+                        </TouchableOpacity>
+                      </View>
+                    ) : (
+                      <TouchableOpacity
+                        style={{
+                          width: '100%',
+                          height: 130,
+                          borderRadius: 12,
+                          borderWidth: 2,
+                          borderColor: Colors.light.border,
+                          borderStyle: 'dashed',
+                          backgroundColor: Colors.light.surfaceLight,
+                          justifyContent: 'center',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                        onPress={handlePickImage}
+                        activeOpacity={0.7}
+                      >
+                        <View style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: Colors.primary + '15', justifyContent: 'center', alignItems: 'center' }}>
+                          <Feather name="camera" size={22} color={Colors.primary} />
+                        </View>
+                        <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.primary }}>
+                          Adicionar Foto do Produto
+                        </Text>
+                        <Text style={{ fontSize: 11, color: Colors.light.textMuted }}>
+                          Toque para escolher da galeria
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text, marginBottom: 4 }}>
+                    Nome do Produto * (Nome comercial — não será traduzido)
+                  </Text>
+                  <TextInput style={styles.inputModal} placeholder="ex: Pastel de Belém, Caipirinha..." placeholderTextColor={Colors.light.textMuted} value={newProdName} onChangeText={setNewProdName} />
+
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text, marginBottom: 4 }}>
+                    Grupo * (Será traduzido para o idioma do visitante)
+                  </Text>
+                  <TextInput style={styles.inputModal} placeholder="ex: Alimentação, Bebidas, Turismo, Serviços..." placeholderTextColor={Colors.light.textMuted} value={newProdCat} onChangeText={setNewProdCat} />
+
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text, marginBottom: 4 }}>
+                    Subgrupo * (Será traduzido para o idioma do visitante)
+                  </Text>
+                  <TextInput style={styles.inputModal} placeholder="ex: Lanches Rápidos, Bebidas Típicas..." placeholderTextColor={Colors.light.textMuted} value={newProdDesc} onChangeText={setNewProdDesc} />
+
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text, marginBottom: 4 }}>
+                    Valor * (Será formatado e traduzido para a moeda do visitante)
+                  </Text>
+                  <TextInput style={styles.inputModal} placeholder="ex: 25.00" placeholderTextColor={Colors.light.textMuted} keyboardType="numeric" value={newProdPrice} onChangeText={setNewProdPrice} />
+                </ScrollView>
+                <View style={styles.modalActions}>
+                  <TouchableOpacity style={styles.modalBtnCancel} onPress={() => setCreateModal(false)}>
+                    <Text style={styles.modalBtnText}>Cancelar</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.modalBtnSubmit} onPress={handleCreateProduct} disabled={isCreating}>
+                    {isCreating ? <ActivityIndicator color="#fff" /> : <Text style={styles.modalBtnSubmitText}>Publicar</Text>}
+                  </TouchableOpacity>
+                </View>
+              </>
+            ) : (
+              <>
+                <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+                  {/* Categoria padrão com chips rápidos */}
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text, marginBottom: 6 }}>
+                    Grupo / Categoria padrão dos itens:
+                  </Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }} contentContainerStyle={{ gap: 6 }}>
+                    {['Entradas', 'Pratos Principais', 'Bebidas', 'Drinks', 'Sobremesas', 'Passeios', 'Hospedagem'].map((cat) => {
+                      const active = bulkDefaultCat === cat;
+                      return (
+                        <TouchableOpacity
+                          key={cat}
+                          onPress={() => setBulkDefaultCat(cat)}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 14,
+                            backgroundColor: active ? Colors.primary : Colors.light.surfaceLight,
+                            borderWidth: 1,
+                            borderColor: active ? Colors.primary : Colors.light.border,
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: '700', color: active ? '#fff' : Colors.light.textSecondary }}>
+                            {cat}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                  <TextInput
+                    style={[styles.inputModal, { paddingVertical: 8, fontSize: 13 }]}
+                    placeholder="Ou digite o grupo padrão (ex: Petiscos)"
+                    placeholderTextColor={Colors.light.textMuted}
+                    value={bulkDefaultCat}
+                    onChangeText={setBulkDefaultCat}
+                  />
+
+                  {/* Botão Colar Lista de Cardápio (WhatsApp / Planilha) */}
+                  <TouchableOpacity
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      backgroundColor: '#FEF3C7',
+                      borderWidth: 1,
+                      borderColor: '#F59E0B',
+                      borderRadius: 10,
+                      paddingVertical: 9,
+                      marginBottom: 10,
+                    }}
+                    onPress={() => setBulkPasteVisible((v) => !v)}
+                  >
+                    <Feather name="clipboard" size={14} color="#B45309" />
+                    <Text style={{ fontSize: 12, fontWeight: '800', color: '#B45309' }}>
+                      {bulkPasteVisible ? 'Fechar importador de texto' : '📋 Colar lista do WhatsApp / Excel (Mais rápido!)'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  {bulkPasteVisible && (
+                    <View style={{ backgroundColor: Colors.light.surfaceLight, borderRadius: 10, padding: 10, borderWidth: 1, borderColor: '#F59E0B', marginBottom: 12 }}>
+                      <Text style={{ fontSize: 11, color: Colors.light.textSecondary, marginBottom: 6 }}>
+                        Cole 1 item por linha (ex: <Text style={{ fontWeight: '700' }}>Caipirinha - 28,00</Text> ou <Text style={{ fontWeight: '700' }}>Moqueca | 89.90 | Pratos | Para 2</Text>):
+                      </Text>
+                      <TextInput
+                        style={[styles.inputModal, { minHeight: 90, textAlignVertical: 'top', fontSize: 13, backgroundColor: '#fff' }]}
+                        multiline
+                        placeholder={'Caipirinha de Limão - 28,00\nMoqueca Baiana | 89,90 | Pratos Principais\nÁgua Mineral 500ml - 8,00'}
+                        placeholderTextColor={Colors.light.textMuted}
+                        value={bulkPasteText}
+                        onChangeText={setBulkPasteText}
+                      />
+                      <TouchableOpacity
+                        style={{ backgroundColor: '#D97706', borderRadius: 8, paddingVertical: 10, alignItems: 'center' }}
+                        onPress={handleParseBulkText}
+                      >
+                        <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>Importar para a Lista</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+
+                  {/* Lista editável de itens */}
+                  <View style={{ gap: 10 }}>
+                    {bulkRows.map((row, idx) => (
+                      <View
+                        key={row.id}
+                        style={{
+                          backgroundColor: Colors.light.surfaceLight,
+                          borderRadius: 10,
+                          padding: 10,
+                          borderWidth: 1,
+                          borderColor: Colors.light.border,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                          <Text style={{ fontSize: 11, fontWeight: '800', color: Colors.primary }}>
+                            Item #{idx + 1}
+                          </Text>
+                          <TouchableOpacity onPress={() => removeBulkRow(row.id)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                            <Feather name="trash-2" size={14} color={Colors.error} />
+                          </TouchableOpacity>
+                        </View>
+
+                        <View style={{ flexDirection: 'row', gap: 8, marginBottom: 6 }}>
+                          <TextInput
+                            style={[styles.inputModal, { flex: 2, marginBottom: 0, paddingVertical: 8, fontSize: 13, backgroundColor: '#fff' }]}
+                            placeholder="Nome do item *"
+                            placeholderTextColor={Colors.light.textMuted}
+                            value={row.name}
+                            onChangeText={(v) => updateBulkRow(row.id, 'name', v)}
+                          />
+                          <TextInput
+                            style={[styles.inputModal, { flex: 1, marginBottom: 0, paddingVertical: 8, fontSize: 13, backgroundColor: '#fff' }]}
+                            placeholder="R$ 0,00 *"
+                            placeholderTextColor={Colors.light.textMuted}
+                            keyboardType="numeric"
+                            value={row.price}
+                            onChangeText={(v) => updateBulkRow(row.id, 'price', v)}
+                          />
+                        </View>
+
+                        <View style={{ flexDirection: 'row', gap: 8 }}>
+                          <TextInput
+                            style={[styles.inputModal, { flex: 1, marginBottom: 0, paddingVertical: 6, fontSize: 12, backgroundColor: '#fff' }]}
+                            placeholder={`Grupo (${bulkDefaultCat})`}
+                            placeholderTextColor={Colors.light.textMuted}
+                            value={row.category}
+                            onChangeText={(v) => updateBulkRow(row.id, 'category', v)}
+                          />
+                          <TextInput
+                            style={[styles.inputModal, { flex: 1.4, marginBottom: 0, paddingVertical: 6, fontSize: 12, backgroundColor: '#fff' }]}
+                            placeholder="Descrição curta (opcional)"
+                            placeholderTextColor={Colors.light.textMuted}
+                            value={row.description}
+                            onChangeText={(v) => updateBulkRow(row.id, 'description', v)}
+                          />
+                        </View>
+                      </View>
+                    ))}
+                  </View>
+
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 10, marginBottom: 8 }}>
+                    <TouchableOpacity
+                      style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, paddingVertical: 9, borderRadius: 8, borderWidth: 1, borderColor: Colors.primary, backgroundColor: Colors.primary + '10' }}
+                      onPress={() => addBulkRows(1)}
+                    >
+                      <Feather name="plus" size={14} color={Colors.primary} />
+                      <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.primary }}>+1 Linha</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, paddingVertical: 9, borderRadius: 8, borderWidth: 1, borderColor: Colors.primary, backgroundColor: Colors.primary + '10' }}
+                      onPress={() => addBulkRows(5)}
+                    >
+                      <Feather name="plus-square" size={14} color={Colors.primary} />
+                      <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.primary }}>+5 Linhas</Text>
+                    </TouchableOpacity>
+                  </View>
+                </ScrollView>
+
+                <View style={styles.modalActions}>
+                  <TouchableOpacity style={styles.modalBtnCancel} onPress={() => setCreateModal(false)} disabled={isCreating}>
+                    <Text style={styles.modalBtnText}>Cancelar</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.modalBtnSubmit, { backgroundColor: '#D97706' }]}
+                    onPress={handleCreateBulkProducts}
+                    disabled={isCreating}
+                  >
+                    {isCreating ? (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <ActivityIndicator color="#fff" size="small" />
+                        <Text style={styles.modalBtnSubmitText}>
+                          {bulkProgress ? `${bulkProgress.done}/${bulkProgress.total}` : 'Salvando...'}
+                        </Text>
+                      </View>
+                    ) : (
+                      <Text style={styles.modalBtnSubmitText}>
+                        Publicar Tudo ({bulkRows.filter((r) => r.name.trim()).length})
+                      </Text>
+                    )}
+                  </TouchableOpacity>
+                </View>
+              </>
+            )}
           </View>
         </KeyboardAvoidingView>
       </Modal>
