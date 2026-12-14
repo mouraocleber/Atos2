@@ -22,6 +22,7 @@ import { getWebRtcHtml } from '../../services/webrtcHtml';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { ringtoneService } from '../../services/RingtoneService';
 import { liveTranslationService, translateText } from '../../services/LiveTranslationService';
+import { getSubscriptionStatus, reportAudioTranslationUsage } from '../../services/subscription';
 
 import * as Clipboard from 'expo-clipboard';
 import SendChargeChatModal from '../../components/SendChargeChatModal';
@@ -167,7 +168,11 @@ export default function ChatRoomScreen() {
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recordingStartMsRef = useRef<number>(0);
   const hasMicPermissionRef = useRef(false);
+  const audioRemainingRef = useRef<number | null>(null);
+  const voipQuotaAlertedRef = useRef(false);
+  const lastVoipQuotaAtRef = useRef<number>(0);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [playingTtsId, setPlayingTtsId] = useState<string | null>(null);
   const soundRef = useRef<any | null>(null);
@@ -881,6 +886,32 @@ export default function ChatRoomScreen() {
 
     let translatedText = data.text;
     if (sourceLang !== targetLang) {
+      if (audioRemainingRef.current !== null && audioRemainingRef.current <= 0) {
+        if (!voipQuotaAlertedRef.current) {
+          voipQuotaAlertedRef.current = true;
+          promptAudioQuotaExceeded();
+        }
+        return;
+      }
+      try {
+        const now = Date.now();
+        const estSeconds = lastVoipQuotaAtRef.current
+          ? Math.min(10, Math.max(2, Math.round((now - lastVoipQuotaAtRef.current) / 1000)))
+          : 4;
+        lastVoipQuotaAtRef.current = now;
+        const usage = await reportAudioTranslationUsage(estSeconds);
+        audioRemainingRef.current = usage.audioSecondsRemaining;
+        if (!usage.allowed) {
+          if (!voipQuotaAlertedRef.current) {
+            voipQuotaAlertedRef.current = true;
+            promptAudioQuotaExceeded();
+          }
+          return;
+        }
+      } catch (qErr) {
+        console.warn('[VoIP Quota] Falha ao contabilizar cota:', qErr);
+      }
+
       try {
         const res = await translateText(data.text, targetLang);
         if (res && res.trim()) {
@@ -1429,11 +1460,48 @@ export default function ChatRoomScreen() {
   };
 
   useEffect(() => {
+    if (user?.id) {
+      getSubscriptionStatus()
+        .then((s) => {
+          audioRemainingRef.current = s.audioSecondsRemaining;
+        })
+        .catch(() => {});
+    }
+  }, [user?.id]);
+
+  const promptAudioQuotaExceeded = () => {
+    Alert.alert(
+      'Minutos de Tradução Esgotados',
+      'Você atingiu o limite mensal de tradução de áudio do seu plano atual. Faça upgrade para continuar traduzindo áudios e ligações.',
+      [
+        { text: 'Agora não', style: 'cancel' },
+        {
+          text: 'Ver Planos',
+          onPress: () => router.push({ pathname: '/(tabs)/settings', params: { openPlans: 'true' } } as any),
+        },
+      ]
+    );
+  };
+
+  useEffect(() => {
     return () => stopRecordingTimer();
   }, []);
 
   const startRecording = async () => {
     try {
+      const myLangShort = (user?.preferredLanguage || (user as any)?.language || language || 'pt').split('-')[0].toLowerCase();
+      const targetLang = (remoteUserLanguageRef.current || remoteUserLanguage || myLangShort).split('-')[0].toLowerCase();
+      if (myLangShort !== targetLang && audioRemainingRef.current !== null && audioRemainingRef.current <= 0) {
+        try {
+          const fresh = await getSubscriptionStatus();
+          audioRemainingRef.current = fresh.audioSecondsRemaining;
+        } catch {}
+        if (audioRemainingRef.current !== null && audioRemainingRef.current <= 0) {
+          promptAudioQuotaExceeded();
+          return;
+        }
+      }
+
       // Cacheia permissão já concedida para iniciar gravação sem atraso
       if (!hasMicPermissionRef.current) {
         const perm = await AudioModule.requestRecordingPermissionsAsync();
@@ -1446,6 +1514,7 @@ export default function ChatRoomScreen() {
 
       await audioRecorder.prepareToRecordAsync();
       audioRecorder.record();
+      recordingStartMsRef.current = Date.now();
       setRecordingSeconds(0);
       setIsRecording(true);
       stopRecordingTimer();
@@ -1531,9 +1600,14 @@ export default function ChatRoomScreen() {
 
   const stopRecordingAndSend = async () => {
     if (!isRecording) return;
+    const elapsedByClock = recordingStartMsRef.current
+      ? Math.max(1, Math.round((Date.now() - recordingStartMsRef.current) / 1000))
+      : 0;
+    const recordedDurationSecs = Math.max(1, elapsedByClock || recordingSeconds || 1);
     stopRecordingTimer();
     setIsRecording(false);
     setRecordingSeconds(0);
+    recordingStartMsRef.current = 0;
 
     const tempId = `temp_audio_${Date.now()}`;
     try {
@@ -1638,10 +1712,24 @@ export default function ChatRoomScreen() {
         const sourceLangShort = detectedLang.split('-')[0].toLowerCase();
 
         if (transcribedText && sourceLangShort !== targetLang) {
+          let canTranslateAudio = true;
           try {
-            translatedText = await translateText(transcribedText, targetLang);
-          } catch (transErr) {
-            console.warn('[Chat] Erro na tradução do áudio via translateText:', transErr);
+            const usage = await reportAudioTranslationUsage(recordedDurationSecs);
+            audioRemainingRef.current = usage.audioSecondsRemaining;
+            if (!usage.allowed) {
+              canTranslateAudio = false;
+              promptAudioQuotaExceeded();
+            }
+          } catch (qErr) {
+            console.warn('[Chat] Falha ao contabilizar cota de áudio:', qErr);
+          }
+
+          if (canTranslateAudio) {
+            try {
+              translatedText = await translateText(transcribedText, targetLang);
+            } catch (transErr) {
+              console.warn('[Chat] Erro na tradução do áudio via translateText:', transErr);
+            }
           }
         }
 

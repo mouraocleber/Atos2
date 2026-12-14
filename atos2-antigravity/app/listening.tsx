@@ -10,6 +10,7 @@ import {
   Alert,
 } from 'react-native';
 import { Feather } from '@expo/vector-icons';
+import { router } from 'expo-router';
 import { Colors } from '../constants/theme';
 import { useAuth } from '../contexts/AuthContext';
 import { useLocalization } from '../contexts/LocalizationContext';
@@ -18,6 +19,7 @@ import {
   TranslationState,
   TranslationResult,
 } from '../services/LiveTranslationService';
+import { getSubscriptionStatus, reportAudioTranslationUsage } from '../services/subscription';
 
 export default function ListeningScreen() {
   const { user } = useAuth();
@@ -38,14 +40,45 @@ export default function ListeningScreen() {
   const barHeight2 = useRef(new Animated.Value(25)).current;
   const barHeight3 = useRef(new Animated.Value(18)).current;
   const barHeight4 = useRef(new Animated.Value(30)).current;
+  const audioRemainingRef = useRef<number | null>(null);
+
+  const showAudioLimitAlert = () => {
+    Alert.alert(
+      'Minutos de Tradução Esgotados',
+      'Você atingiu o limite mensal de tradução de áudio do seu plano atual. Faça upgrade para continuar usando o Modo Escuta.',
+      [
+        { text: 'Agora não', style: 'cancel' },
+        {
+          text: 'Ver Planos',
+          onPress: () => router.push({ pathname: '/(tabs)/settings', params: { openPlans: 'true' } } as any),
+        },
+      ]
+    );
+  };
+
+  useEffect(() => {
+    getSubscriptionStatus()
+      .then((s) => {
+        audioRemainingRef.current = s.audioSecondsRemaining;
+      })
+      .catch(() => {});
+  }, [user?.id]);
 
   useEffect(() => {
     // Configura os callbacks do serviço
     liveTranslationService.setCallbacks({
       onStateChange: (newState: TranslationState) => setState(newState),
       onDetectedLanguage: (langName: string) => setDetectedLangName(langName),
-      onTranslationResult: (result: TranslationResult) => {
+      onTranslationResult: async (result: TranslationResult) => {
         setHistory((prev) => [result, ...prev.slice(0, 15)]);
+        try {
+          const usage = await reportAudioTranslationUsage(4);
+          audioRemainingRef.current = usage.audioSecondsRemaining;
+          if (!usage.allowed) {
+            await liveTranslationService.stopListening();
+            showAudioLimitAlert();
+          }
+        } catch {}
       },
       onAudioLevel: (level: number) => {
         setAudioLevel(level);
@@ -104,6 +137,14 @@ export default function ListeningScreen() {
 
   const toggleListening = async () => {
     if (state === 'idle') {
+      try {
+        const s = await getSubscriptionStatus();
+        audioRemainingRef.current = s.audioSecondsRemaining;
+        if (s.audioSecondsRemaining <= 0) {
+          showAudioLimitAlert();
+          return;
+        }
+      } catch {}
       const success = await liveTranslationService.startListening(userTargetLanguage);
       if (!success) {
         Alert.alert('Erro', 'Não foi possível ativar o Modo Escuta. Verifique as permissões de áudio.');

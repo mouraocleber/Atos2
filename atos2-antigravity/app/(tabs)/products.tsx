@@ -11,6 +11,7 @@ import api, { SERVER_URL } from '../../services/api';
 import { useAuth } from '../../contexts/AuthContext';
 import { useLocalization } from '../../contexts/LocalizationContext';
 import { translateText, translateBatch, formatLocalizedPrice, refreshExchangeRates } from '../../services/LiveTranslationService';
+import { getSubscriptionStatus, getPlanLimits, SubscriptionStatusResponse } from '../../services/subscription';
 import { useOnboarding } from '../../contexts/OnboardingContext';
 import CoachMark from '../../components/CoachMark';
 import CachedImage from '../../components/CachedImage';
@@ -362,6 +363,7 @@ function MarketplaceScreenInner() {
   // Create modal
   const [createModal, setCreateModal] = useState(false);
   const [createTab, setCreateTab] = useState<'single' | 'bulk'>('single');
+  const [subStatus, setSubStatus] = useState<SubscriptionStatusResponse | null>(null);
   const [newProdName, setNewProdName] = useState('');
   const [newProdPrice, setNewProdPrice] = useState('');
   const [newProdDesc, setNewProdDesc] = useState('');
@@ -473,10 +475,30 @@ function MarketplaceScreenInner() {
     }
   }, []);
 
+  const refreshSubscriptionStatus = useCallback(async () => {
+    try {
+      const s = await getSubscriptionStatus();
+      setSubStatus(s);
+    } catch {}
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshSubscriptionStatus();
+    }, [refreshSubscriptionStatus])
+  );
+
+  const activePlan = subStatus?.plan || (user?.plan as 'FREE' | 'PRO' | 'BUSINESS' | undefined) || 'FREE';
+  const planLimits = getPlanLimits(activePlan);
+  const menuItemsCount = subStatus?.menuItemsCount ?? myProducts.length;
+
   useEffect(() => { loadMarketplace(); }, []);
 
   useEffect(() => {
-    if (mode === 'meus') loadMyProducts();
+    if (mode === 'meus') {
+      loadMyProducts();
+      refreshSubscriptionStatus();
+    }
   }, [mode]);
 
   const onRefresh = () => {
@@ -493,13 +515,48 @@ function MarketplaceScreenInner() {
   };
 
   // ─── Ações ───────────────────────────────────────────────────────────────────
-  const handleOpenCreate = () => {
-    if (user?.plan === 'FREE' || !user?.plan) {
+  const openPlansModal = () => {
+    setCreateModal(false);
+    router.push({ pathname: '/(tabs)/settings', params: { openPlans: 'true' } } as any);
+  };
+
+  const handleOpenCreate = async () => {
+    let latest = subStatus;
+    try {
+      latest = await getSubscriptionStatus();
+      setSubStatus(latest);
+    } catch {}
+
+    const planNow = latest?.plan || activePlan;
+    const limitsNow = getPlanLimits(planNow);
+    const countNow = latest?.menuItemsCount ?? menuItemsCount;
+
+    if (planNow === 'FREE' || limitsNow.menuMaxItems === 0) {
       Alert.alert(
-        'Vitrine Exclusiva',
-        'Apenas vendedores PRO e BUSINESS podem anunciar produtos.\nAssine na aba Configurações.'
+        'Vitrine / MENU Exclusivo',
+        'No plano FREE a vitrine é apenas para visualização. Assine o plano PRO (até 100 itens) ou BUSINESS (ilimitado + lote) para cadastrar seu MENU.',
+        [
+          { text: 'Agora não', style: 'cancel' },
+          { text: 'Ver Planos', onPress: openPlansModal },
+        ]
       );
       return;
+    }
+
+    if (limitsNow.menuMaxItems !== null && countNow >= limitsNow.menuMaxItems) {
+      Alert.alert(
+        'Limite do Plano PRO Atingido',
+        `Você atingiu o limite de ${limitsNow.menuMaxItems} itens no MENU do plano PRO. Faça upgrade para o plano BUSINESS para ter itens ilimitados e importação em lote.`,
+        [
+          { text: 'Agora não', style: 'cancel' },
+          { text: 'Assinar BUSINESS', onPress: openPlansModal },
+        ]
+      );
+      return;
+    }
+
+    if (!limitsNow.allowBulkImport) {
+      setCreateTab('single');
     }
     setCreateModal(true);
   };
@@ -557,10 +614,19 @@ function MarketplaceScreenInner() {
       setNewProdImage(null);
       loadMarketplace();
       if (mode === 'meus') loadMyProducts();
+      refreshSubscriptionStatus();
     } catch (err: any) {
       console.error('[Vitrine] Erro ao cadastrar produto:', err?.response?.data || err?.message);
+      const code = err?.response?.data?.code;
       const msg = err?.response?.data?.message || 'Não foi possível publicar o produto.';
-      Alert.alert('Erro', msg);
+      if (code === 'PLAN_UPGRADE_REQUIRED' || code === 'PLAN_LIMIT_REACHED') {
+        Alert.alert('Limite do Plano', msg, [
+          { text: 'Fechar', style: 'cancel' },
+          { text: 'Ver Planos', onPress: openPlansModal },
+        ]);
+      } else {
+        Alert.alert('Erro', msg);
+      }
     } finally {
       setIsCreating(false);
     }
@@ -666,6 +732,17 @@ function MarketplaceScreenInner() {
   };
 
   const handleCreateBulkProducts = async () => {
+    if (!planLimits.allowBulkImport) {
+      return Alert.alert(
+        'Recurso do Plano BUSINESS',
+        'A importação em lote (⚡ Vários Itens) está disponível apenas no plano BUSINESS (R$ 99,90/mês).',
+        [
+          { text: 'Agora não', style: 'cancel' },
+          { text: 'Ver Planos', onPress: openPlansModal },
+        ]
+      );
+    }
+
     const activeRows = bulkRows.filter((r) => r.name.trim() || r.price.trim());
     if (activeRows.length === 0) {
       return Alert.alert('Atenção', 'Preencha pelo menos 1 item com Nome e Valor.');
@@ -699,6 +776,7 @@ function MarketplaceScreenInner() {
               price: normalizePriceString(r.price),
               category: (r.category.trim() || bulkDefaultCat.trim() || 'Gerais'),
               description: r.description.trim() || undefined,
+              isBulk: true,
             })
           )
         );
@@ -716,6 +794,7 @@ function MarketplaceScreenInner() {
 
       loadMarketplace();
       if (mode === 'meus') loadMyProducts();
+      refreshSubscriptionStatus();
 
       if (failedRows.length === 0) {
         Alert.alert('Cardápio Publicado! 🎉', `${successCount} itens adicionados ao seu MENU com sucesso!`);
@@ -964,6 +1043,50 @@ function MarketplaceScreenInner() {
           </Text>
         </TouchableOpacity>
       </View>
+
+      {/* Barra de Status do Plano no MENU (somente em Meus Produtos) */}
+      {mode === 'meus' && (
+        <View
+          style={{
+            marginHorizontal: Spacing.md,
+            marginBottom: Spacing.sm,
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            borderRadius: BorderRadius.md,
+            backgroundColor: activePlan === 'FREE' ? '#FEF2F2' : activePlan === 'BUSINESS' ? '#FEF3C7' : '#EFF6FF',
+            borderWidth: 1,
+            borderColor: activePlan === 'FREE' ? '#FECACA' : activePlan === 'BUSINESS' ? '#FCD34D' : '#BFDBFE',
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <View style={{ flex: 1 }}>
+            <Text style={{ fontSize: 12, fontWeight: '800', color: activePlan === 'FREE' ? '#991B1B' : activePlan === 'BUSINESS' ? '#92400E' : '#1E40AF' }}>
+              {activePlan === 'FREE'
+                ? 'Plano FREE • Vitrine desabilitada para anúncios'
+                : activePlan === 'PRO'
+                ? `Plano PRO • MENU: ${menuItemsCount} / ${planLimits.menuMaxItems} itens`
+                : `Plano BUSINESS • MENU Ilimitado (${menuItemsCount} itens)`}
+            </Text>
+            <Text style={{ fontSize: 11, color: Colors.light.textSecondary }}>
+              {activePlan === 'FREE'
+                ? 'Assine PRO ou BUSINESS para publicar seu cardápio'
+                : activePlan === 'PRO'
+                ? 'Para importação em lote e itens ilimitados, mude para BUSINESS'
+                : 'Importação em lote e palavras em destaque liberadas'}
+            </Text>
+          </View>
+          {activePlan !== 'BUSINESS' && (
+            <TouchableOpacity
+              onPress={openPlansModal}
+              style={{ backgroundColor: Colors.primary, paddingHorizontal: 10, paddingVertical: 6, borderRadius: BorderRadius.full }}
+            >
+              <Text style={{ color: '#fff', fontSize: 11, fontWeight: '800' }}>Upgrade</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
 
       {/* Barra de Busca */}
       <View ref={searchRef} style={styles.searchContainer}>
@@ -1333,6 +1456,27 @@ function MarketplaceScreenInner() {
                   </TouchableOpacity>
                 </View>
               </>
+            ) : !planLimits.allowBulkImport ? (
+              <View style={{ paddingVertical: 18, alignItems: 'center', gap: 10 }}>
+                <View style={{ width: 54, height: 54, borderRadius: 27, backgroundColor: '#FEF3C7', justifyContent: 'center', alignItems: 'center' }}>
+                  <Feather name="layers" size={26} color="#D97706" />
+                </View>
+                <Text style={{ fontSize: 16, fontWeight: '800', color: Colors.light.text, textAlign: 'center' }}>
+                  Importação em Lote é do Plano BUSINESS
+                </Text>
+                <Text style={{ fontSize: 13, color: Colors.light.textSecondary, textAlign: 'center', lineHeight: 19 }}>
+                  No plano PRO você pode cadastrar até 100 itens no MENU individualmente.{'\n'}
+                  Para importar vários itens de uma vez e ter MENU ilimitado, faça upgrade para o plano BUSINESS (R$ 99,90/mês).
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 10, width: '100%', marginTop: 8 }}>
+                  <TouchableOpacity style={styles.modalBtnCancel} onPress={() => setCreateTab('single')}>
+                    <Text style={styles.modalBtnText}>Voltar para 1 Item</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={[styles.modalBtnSubmit, { backgroundColor: '#D97706' }]} onPress={openPlansModal}>
+                    <Text style={styles.modalBtnSubmitText}>Assinar BUSINESS</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
             ) : (
               <>
                 <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">

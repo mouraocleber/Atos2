@@ -1,9 +1,10 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, ScrollView, Alert, Modal,
-  TextInput, ActivityIndicator, KeyboardAvoidingView, Platform, Switch, Image
+  TextInput, ActivityIndicator, KeyboardAvoidingView, Platform, Switch, Image,
+  AppState, Linking
 } from 'react-native';
-import { router, useFocusEffect } from 'expo-router';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { Feather, Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { Colors, Spacing, FontSize, BorderRadius } from '../../constants/theme';
@@ -11,6 +12,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useBiometric } from '../../contexts/BiometricContext';
 import { useLocalization } from '../../contexts/LocalizationContext';
 import { useOnboarding } from '../../contexts/OnboardingContext';
+import { useSocket } from '../../contexts/SocketContext';
 import CoachMark from '../../components/CoachMark';
 import api from '../../services/api';
 import CachedImage from '../../components/CachedImage';
@@ -20,9 +22,22 @@ import { clearMediaCache, getMediaCacheSize } from '../../services/MediaCacheSer
 import { LANGUAGES } from '../../constants/translations';
 import { PixConfigModal } from '../../components/PixConfigModal';
 import { getMerchantPixConfig, MerchantPixConfig, PIX_TYPE_LABELS } from '../../services/pixService';
+import {
+  PLAN_CATALOG,
+  getSubscriptionStatus,
+  createSubscriptionCheckout,
+  verifySubscriptionOrder,
+  SubscriptionStatusResponse,
+  SubscriptionCheckoutResponse,
+  BillingCycle,
+  SubscriptionPaymentMethod,
+} from '../../services/subscription';
+import { openSolanaWalletApp } from '../../services/solana';
 
 export default function SettingsScreen() {
   const { user, signOut, updateUser, refreshUser } = useAuth();
+  const { socket } = useSocket();
+  const searchParams = useLocalSearchParams<{ openPlans?: string; sub_order?: string }>();
   const { isBiometricSupported, isBiometricEnabled, setBiometricEnabled } = useBiometric();
   const { setAppLanguage, t } = useLocalization();
   const [pixConfigVisible, setPixConfigVisible] = useState(false);
@@ -133,9 +148,111 @@ export default function SettingsScreen() {
   const [kwPosition, setKwPosition] = useState('1');
   const [kwSaving, setKwSaving] = useState(false);
 
-  // Plan Modal
+  // Plan & Subscription Automated Management
   const [planModal, setPlanModal] = useState(false);
   const [planUpgrading, setPlanUpgrading] = useState(false);
+  const [subStatus, setSubStatus] = useState<SubscriptionStatusResponse | null>(null);
+  const [checkoutTargetPlan, setCheckoutTargetPlan] = useState<'PRO' | 'BUSINESS' | null>(null);
+  const [checkoutCycle, setCheckoutCycle] = useState<BillingCycle>('MONTHLY');
+  const [checkoutMethod, setCheckoutMethod] = useState<SubscriptionPaymentMethod>('PIX');
+  const [activeSubOrder, setActiveSubOrder] = useState<SubscriptionCheckoutResponse | null>(null);
+  const [verifyingSubOrder, setVerifyingSubOrder] = useState(false);
+  const [pixCopied, setPixCopied] = useState(false);
+
+  const loadSubscriptionStatus = React.useCallback(async () => {
+    try {
+      const data = await getSubscriptionStatus();
+      setSubStatus(data);
+    } catch (_) {}
+  }, []);
+
+  useFocusEffect(
+    React.useCallback(() => {
+      loadSubscriptionStatus();
+    }, [loadSubscriptionStatus])
+  );
+
+  useEffect(() => {
+    if (searchParams.openPlans === 'true') {
+      setPlanModal(true);
+    }
+    if (searchParams.sub_order) {
+      verifySubscriptionOrder(searchParams.sub_order)
+        .then(async (res) => {
+          if (res.paid) {
+            await refreshUser();
+            await loadSubscriptionStatus();
+            Alert.alert('Assinatura Ativa! 🎉', 'Pagamento confirmado e plano liberado automaticamente!');
+          }
+        })
+        .catch(() => {});
+    }
+  }, [searchParams.openPlans, searchParams.sub_order]);
+
+  // Escuta evento em tempo real do servidor quando webhook PIX/Stripe aprova o pagamento
+  useEffect(() => {
+    if (!socket) return;
+    const onPlanActivated = async (payload: any) => {
+      await refreshUser();
+      await loadSubscriptionStatus();
+      if (activeSubOrder && payload?.orderId === activeSubOrder.orderId) {
+        setActiveSubOrder(null);
+        setCheckoutTargetPlan(null);
+        setPlanModal(false);
+        Alert.alert('Plano Liberado! 🎉', `Seu plano ${payload.plan} foi validado e ativado automaticamente!`);
+      }
+    };
+    socket.on('planActivated', onPlanActivated);
+    return () => {
+      socket.off('planActivated', onPlanActivated);
+    };
+  }, [socket, activeSubOrder]);
+
+  // Auto-polling de verificação para PIX ou Solana Pay enquanto a cobrança estiver aberta
+  useEffect(() => {
+    if (!activeSubOrder?.orderId) return;
+    if (activeSubOrder.paymentMethod !== 'PIX' && activeSubOrder.paymentMethod !== 'SOLANA_USDC') return;
+
+    const timer = setInterval(async () => {
+      try {
+        const res = await verifySubscriptionOrder(activeSubOrder.orderId);
+        if (res.paid) {
+          clearInterval(timer);
+          await refreshUser();
+          await loadSubscriptionStatus();
+          const activatedPlan = activeSubOrder.plan;
+          setActiveSubOrder(null);
+          setCheckoutTargetPlan(null);
+          setPlanModal(false);
+          Alert.alert('Pagamento Confirmado! 🎉', `Plano ${activatedPlan} liberado automaticamente!`);
+        }
+      } catch (_) {}
+    }, 3500);
+
+    return () => clearInterval(timer);
+  }, [activeSubOrder?.orderId, activeSubOrder?.paymentMethod]);
+
+  // Auto-verifica Stripe quando o usuário volta do navegador para o app
+  useEffect(() => {
+    if (!activeSubOrder?.orderId || activeSubOrder.paymentMethod !== 'CARD') return;
+    const sub = AppState.addEventListener('change', async (nextState) => {
+      if (nextState === 'active' && activeSubOrder?.orderId) {
+        try {
+          const res = await verifySubscriptionOrder(activeSubOrder.orderId);
+          if (res.paid) {
+            await refreshUser();
+            await loadSubscriptionStatus();
+            const activatedPlan = activeSubOrder.plan;
+            setActiveSubOrder(null);
+            setCheckoutTargetPlan(null);
+            setPlanModal(false);
+            Alert.alert('Assinatura Confirmada! 🎉', `Plano ${activatedPlan} liberado automaticamente via Stripe!`);
+          }
+        } catch (_) {}
+      }
+    });
+    return () => sub.remove();
+  }, [activeSubOrder?.orderId, activeSubOrder?.paymentMethod]);
 
   async function toggleSearchable(value: boolean) {
     setIsSearchable(value);
@@ -215,37 +332,53 @@ export default function SettingsScreen() {
     }
   }
 
-  async function handleUpgradePlan(planType: 'PRO' | 'BUSINESS' | 'ENTERPRISE') {
-    const prices = {
-      PRO:        { m: 99.90,  a: 999.00,  usdM: 19.99, usdA: 199.90 },
-      BUSINESS:   { m: 299.90, a: 2999.00, usdM: 59.99, usdA: 599.90 },
-      ENTERPRISE: { m: 499.90, a: 4999.00, usdM: 99.99, usdA: 999.90 },
-    };
-    const { m, a, usdM, usdA } = prices[planType];
-    const isCurrentPlan = user?.plan === planType;
-
-    Alert.alert(
-      isCurrentPlan ? `Renovar Plano ${planType}` : `Assinar Plano ${planType}`,
-      `Plano atual: ${user?.plan || 'FREE'}\n\nMensal: R$ ${m.toFixed(2).replace('.', ',')}/mês\nAnual: R$ ${a.toFixed(2).replace('.', ',')}/ano (2 meses grátis)\n\n${user?.plan === 'FREE' ? '⭐ 90 dias grátis sem cobrança para novos assinantes!' : ''}`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        { text: `Mensal (R$ ${m.toFixed(2).replace('.', ',')})`, onPress: () => confirmUpgrade(planType, 'MONTHLY') },
-        { text: `Anual (R$ ${a.toFixed(2).replace('.', ',')}) ⭐`, onPress: () => confirmUpgrade(planType, 'ANNUAL') }
-      ]
-    );
+  function handleUpgradePlan(planType: 'PRO' | 'BUSINESS') {
+    setCheckoutTargetPlan(planType);
+    setCheckoutCycle('MONTHLY');
+    setCheckoutMethod('PIX');
+    setActiveSubOrder(null);
   }
 
-  async function confirmUpgrade(planType: 'PRO' | 'BUSINESS' | 'ENTERPRISE', billingCycle: 'MONTHLY' | 'ANNUAL') {
+  async function handleStartSubscriptionCheckout() {
+    if (!checkoutTargetPlan) return;
     setPlanUpgrading(true);
     try {
-      const res = await api.post('/auth/upgrade-plan', { plan: planType, billingCycle });
-      Alert.alert('Sucesso 🎉', res.data.message);
-      await refreshUser();
-      setPlanModal(false);
-    } catch(e: any) {
-      Alert.alert('Erro', e?.response?.data?.message || 'Falha ao realizar upgrade');
+      const order = await createSubscriptionCheckout({
+        plan: checkoutTargetPlan,
+        billingCycle: checkoutCycle,
+        paymentMethod: checkoutMethod,
+      });
+      setActiveSubOrder(order);
+      if (checkoutMethod === 'CARD' && order.sessionUrl) {
+        await Linking.openURL(order.sessionUrl);
+      }
+    } catch (e: any) {
+      Alert.alert('Erro na Cobrança', e?.response?.data?.message || e?.message || 'Não foi possível gerar o pagamento da assinatura.');
     } finally {
       setPlanUpgrading(false);
+    }
+  }
+
+  async function handleManualVerifySubscription() {
+    if (!activeSubOrder?.orderId) return;
+    setVerifyingSubOrder(true);
+    try {
+      const res = await verifySubscriptionOrder(activeSubOrder.orderId);
+      if (res.paid) {
+        await refreshUser();
+        await loadSubscriptionStatus();
+        const activatedPlan = activeSubOrder.plan;
+        setActiveSubOrder(null);
+        setCheckoutTargetPlan(null);
+        setPlanModal(false);
+        Alert.alert('Plano Liberado! 🎉', `Pagamento validado! Seu Plano ${activatedPlan} já está ativo.`);
+      } else {
+        Alert.alert('Aguardando Confirmação', 'Ainda não identificamos a compensação desse pagamento. Assim que pagar, aguarde alguns segundos e toque em verificar.');
+      }
+    } catch (e: any) {
+      Alert.alert('Erro ao Verificar', e?.response?.data?.message || e?.message || 'Falha ao consultar pagamento.');
+    } finally {
+      setVerifyingSubOrder(false);
     }
   }
 
@@ -435,33 +568,71 @@ export default function SettingsScreen() {
       <View ref={planSectionRef} style={styles.section}>
         <Text style={styles.sectionTitle}>{t('section_plan') || 'Meu Plano e Privacidade'}</Text>
         <View style={styles.menuGroup}>
-          {/* ← CORRIGIDO: sempre abre o modal de plano */}
           <MenuItem 
             icon="star" 
-            title={`Plano Atual: ${user?.plan || 'FREE'}`} 
+            title={`Plano Atual: ${subStatus?.plan || user?.plan || 'FREE'}`} 
             subtitle={
-              user?.plan === 'FREE'
-                ? 'Toque para ver opções PRO e BUSINESS'
-                : `Válido até: ${user?.planExpiresAt ? new Date(user.planExpiresAt).toLocaleDateString('pt-BR') : 'Ativo'}`
+              (subStatus?.plan || user?.plan || 'FREE') === 'FREE'
+                ? `15 min áudio/mês • Toque para assinar PRO ou BUSINESS`
+                : `Válido até: ${
+                    (subStatus?.planExpiresAt || user?.planExpiresAt)
+                      ? new Date(subStatus?.planExpiresAt || (user?.planExpiresAt as any)).toLocaleDateString('pt-BR')
+                      : 'Ativo'
+                  }`
             } 
-            onPress={() => setPlanModal(true)}
+            onPress={() => { loadSubscriptionStatus(); setPlanModal(true); }}
             rightComponent={
               <View style={{
-                backgroundColor: user?.plan === 'FREE' ? Colors.light.border : user?.plan === 'PRO' ? Colors.secondary + '30' : Colors.primary + '30',
+                backgroundColor: (subStatus?.plan || user?.plan || 'FREE') === 'FREE' ? Colors.light.border : (subStatus?.plan || user?.plan) === 'PRO' ? Colors.secondary + '30' : Colors.primary + '30',
                 paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12
               }}>
                 <Text style={{
-                  color: user?.plan === 'FREE' ? Colors.light.textMuted : user?.plan === 'PRO' ? Colors.secondaryDark : Colors.primary,
+                  color: (subStatus?.plan || user?.plan || 'FREE') === 'FREE' ? Colors.light.textMuted : (subStatus?.plan || user?.plan) === 'PRO' ? Colors.secondaryDark : Colors.primary,
                   fontWeight: '800', fontSize: 11
                 }}>
-                  {user?.plan || 'FREE'}
+                  {subStatus?.plan || user?.plan || 'FREE'}
                 </Text>
               </View>
             }
           />
 
+          {/* Painel de Consumo em Tempo Real (Áudio e MENU) */}
+          {subStatus && (
+            <View style={{ paddingHorizontal: Spacing.md, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: Colors.light.border, gap: 8 }}>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text }}>
+                  🎙️ Tradução de Áudio (mês)
+                </Text>
+                <Text style={{ fontSize: 12, fontWeight: '800', color: subStatus.audioSecondsRemaining <= 60 ? Colors.error : Colors.primary }}>
+                  {subStatus.audioMinutesUsed} / {subStatus.audioMinutesLimit} min
+                </Text>
+              </View>
+              <View style={{ height: 6, backgroundColor: Colors.light.border, borderRadius: 3, overflow: 'hidden' }}>
+                <View
+                  style={{
+                    height: '100%',
+                    width: `${Math.min(100, Math.round((subStatus.audioSecondsUsed / Math.max(1, subStatus.audioSecondsLimit)) * 100))}%`,
+                    backgroundColor: subStatus.audioSecondsRemaining <= 60 ? Colors.error : Colors.primary,
+                  }}
+                />
+              </View>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
+                <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.text }}>
+                  📖 Vitrine MENU
+                </Text>
+                <Text style={{ fontSize: 12, fontWeight: '700', color: Colors.light.textSecondary }}>
+                  {subStatus.plan === 'FREE'
+                    ? 'Apenas visualização (0 itens)'
+                    : subStatus.menuMaxItems === null
+                      ? `${subStatus.menuItemsCount} itens (Ilimitado + Lote)`
+                      : `${subStatus.menuItemsCount} / ${subStatus.menuMaxItems} itens`}
+                </Text>
+              </View>
+            </View>
+          )}
+
           <MenuItem icon="eye-off" title="Ocultar meu Perfil Nativamente" subtitle="Remove seu perfil 100% de qualquer busca (Funcionalidade Global)" rightComponent={<Switch value={!isSearchable} onValueChange={(val) => toggleSearchable(!val)} trackColor={{true: Colors.error}} />} />
-          <MenuItem icon="award" title="Palavras-Chave de Destaque" subtitle="Apenas para contas PRO e BUSINESS" onPress={() => setKwVisible(true)} />
+          <MenuItem icon="award" title="Palavras-Chave de Destaque" subtitle="Liberado para planos PRO e BUSINESS" onPress={() => setKwVisible(true)} />
         </View>
       </View>
 
@@ -835,175 +1006,335 @@ export default function SettingsScreen() {
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* ═══ Modal de Gerenciamento de Plano ═══ */}
-      <Modal visible={planModal} transparent animationType="slide">
+      {/* ═══ Modal de Gerenciamento de Plano & Assinatura Automatizada ═══ */}
+      <Modal visible={planModal} transparent animationType="slide" onRequestClose={() => { setPlanModal(false); setCheckoutTargetPlan(null); setActiveSubOrder(null); }}>
         <View style={styles.modalOverlay}>
-          <View style={[styles.modalContent, { maxHeight: '92%', padding: 0, overflow: 'hidden' }]}>
+          <View style={[styles.modalContent, { maxHeight: '94%', padding: 0, overflow: 'hidden' }]}>
 
             {/* Header */}
             <View style={{ backgroundColor: Colors.primary, padding: Spacing.lg, alignItems: 'center' }}>
-              <Feather name="star" size={32} color="#fff" />
-              <Text style={{ color: '#fff', fontSize: 20, fontWeight: '800', marginTop: 8 }}>Escolha seu Plano</Text>
-              <Text style={{ color: 'rgba(255,255,255,0.8)', fontSize: 13, marginTop: 4, textAlign: 'center' }}>
-                Plano atual: <Text style={{ fontWeight: '800' }}>{user?.plan || 'FREE'}</Text>
+              <Feather name={checkoutTargetPlan ? 'credit-card' : 'star'} size={30} color="#fff" />
+              <Text style={{ color: '#fff', fontSize: 20, fontWeight: '800', marginTop: 6 }}>
+                {activeSubOrder
+                  ? `Pagamento Plano ${activeSubOrder.plan}`
+                  : checkoutTargetPlan
+                    ? `Assinar Plano ${checkoutTargetPlan}`
+                    : 'Gestão de Plano e Consumo'}
+              </Text>
+              <Text style={{ color: 'rgba(255,255,255,0.85)', fontSize: 13, marginTop: 4, textAlign: 'center' }}>
+                Plano atual: <Text style={{ fontWeight: '800' }}>{subStatus?.plan || user?.plan || 'FREE'}</Text>
+                {subStatus ? ` • ${subStatus.audioMinutesUsed}/${subStatus.audioMinutesLimit} min usados` : ''}
               </Text>
             </View>
 
-            <ScrollView style={{ padding: Spacing.md }} showsVerticalScrollIndicator={false}>
-
-              {/* Card FREE */}
-              <View style={[styles.planCard, user?.plan === 'FREE' && styles.planCardActive]}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <View>
-                    <Text style={styles.planName}>FREE</Text>
-                    <Text style={styles.planPrice}>R$ 0 / mês</Text>
-                  </View>
-                  <View style={[styles.planBadge, { backgroundColor: Colors.light.border }]}>
-                    <Text style={[styles.planBadgeText, { color: Colors.light.textMuted }]}>Gratuito</Text>
-                  </View>
+            {activeSubOrder ? (
+              <ScrollView style={{ padding: Spacing.md }} showsVerticalScrollIndicator={false}>
+                <View style={{ backgroundColor: Colors.light.surfaceLight, borderRadius: 12, padding: 14, borderWidth: 1, borderColor: Colors.light.border, marginBottom: 14, alignItems: 'center' }}>
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.light.text }}>
+                    Plano {activeSubOrder.plan} ({activeSubOrder.billingCycle === 'ANNUAL' ? 'Anual' : 'Mensal'})
+                  </Text>
+                  <Text style={{ fontSize: 24, fontWeight: '800', color: Colors.primary, marginTop: 4 }}>
+                    R$ {activeSubOrder.amountBrl.toFixed(2).replace('.', ',')}
+                  </Text>
+                  {activeSubOrder.paymentMethod === 'SOLANA_USDC' && activeSubOrder.amountUsdc && (
+                    <Text style={{ fontSize: 14, fontWeight: '700', color: '#10B981', marginTop: 2 }}>
+                      ≈ {activeSubOrder.amountUsdc.toFixed(2)} USDC (Solana Mainnet)
+                    </Text>
+                  )}
                 </View>
-                <Text style={styles.planFeature}>✓  Mensagens ilimitadas</Text>
-                <Text style={styles.planFeature}>✓  Carteira Multi-Moeda (Moeda Local & Solana/USDC)</Text>
-                <Text style={styles.planFeature}>✗  Sem acesso à Vitrine</Text>
-                <Text style={styles.planFeature}>✗  Sem palavras-chave</Text>
-                {user?.plan === 'FREE' && (
-                  <View style={[styles.planCurrentBadge, { backgroundColor: Colors.light.surfaceLight }]}>
-                    <Text style={{ color: Colors.light.textMuted, fontWeight: '700', fontSize: 12 }}>Plano Atual</Text>
-                  </View>
-                )}
-              </View>
 
-              {/* Card PRO */}
-              <View style={[styles.planCard, { borderColor: Colors.secondary }, user?.plan === 'PRO' && styles.planCardActivePro]}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <View>
-                    <Text style={[styles.planName, { color: Colors.secondaryDark }]}>PRO (1 Usuário)</Text>
-                    <Text style={styles.planPrice}>R$ 99,90/mês <Text style={{ fontSize: 12, color: Colors.light.textMuted }}>ou R$ 999,00/ano</Text></Text>
-                  </View>
-                  <View style={[styles.planBadge, { backgroundColor: Colors.secondary + '20' }]}>
-                    <Text style={[styles.planBadgeText, { color: Colors.secondaryDark }]}>Popular</Text>
-                  </View>
-                </View>
-                <Text style={styles.planFeature}>✓  1 Licença de Usuário / Atendente</Text>
-                <Text style={styles.planFeature}>✓  Tradução em Tempo Real no Balcão/Ponto</Text>
-                <Text style={styles.planFeature}>✓  Tradução de Cardápio e Chat Multilíngue</Text>
-                <Text style={[styles.planFeature, { color: Colors.secondary, fontWeight: '700' }]}>⭐ 90 dias grátis para novos assinantes!</Text>
-                {user?.plan === 'PRO' ? (
-                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
-                    <View style={[styles.planCurrentBadge, { flex: 1, backgroundColor: Colors.secondary + '20' }]}>
-                      <Text style={{ color: Colors.secondaryDark, fontWeight: '700', fontSize: 12 }}>Plano Atual ✓</Text>
+                {activeSubOrder.paymentMethod === 'PIX' && activeSubOrder.pix?.qr_code && (
+                  <View style={{ alignItems: 'center', gap: 12 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.light.text, textAlign: 'center' }}>
+                      Escaneie o QR Code PIX ou copie o código abaixo:
+                    </Text>
+                    <View style={{ backgroundColor: '#fff', padding: 14, borderRadius: 14, borderWidth: 1, borderColor: Colors.light.border }}>
+                      <QRCode value={activeSubOrder.pix.qr_code} size={190} />
                     </View>
                     <TouchableOpacity
-                      style={[styles.planBtn, { flex: 1, backgroundColor: Colors.secondary }]}
+                      style={[styles.planBtn, { width: '100%', backgroundColor: pixCopied ? '#10B981' : Colors.primary }]}
+                      onPress={async () => {
+                        await Clipboard.setStringAsync(activeSubOrder.pix?.qr_code || '');
+                        setPixCopied(true);
+                        setTimeout(() => setPixCopied(false), 2500);
+                      }}
+                    >
+                      <Text style={styles.planBtnText}>
+                        {pixCopied ? '✓ Código PIX Copiado!' : '📋 Copiar Código PIX (Copia e Cola)'}
+                      </Text>
+                    </TouchableOpacity>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4 }}>
+                      <ActivityIndicator size="small" color={Colors.primary} />
+                      <Text style={{ fontSize: 12, color: Colors.light.textSecondary }}>
+                        Aguardando validação automática do PIX...
+                      </Text>
+                    </View>
+                  </View>
+                )}
+
+                {activeSubOrder.paymentMethod === 'CARD' && (
+                  <View style={{ alignItems: 'center', gap: 12, paddingVertical: 10 }}>
+                    <Ionicons name="card" size={44} color={Colors.primary} />
+                    <Text style={{ fontSize: 14, fontWeight: '700', color: Colors.light.text, textAlign: 'center' }}>
+                      Checkout Stripe Recorrente Aberto
+                    </Text>
+                    <Text style={{ fontSize: 12, color: Colors.light.textSecondary, textAlign: 'center' }}>
+                      Conclua o pagamento com Cartão, Apple Pay ou Google Pay na aba segura da Stripe. A liberação ocorre automaticamente assim que aprovado.
+                    </Text>
+                    {activeSubOrder.sessionUrl && (
+                      <TouchableOpacity
+                        style={[styles.planBtn, { width: '100%', backgroundColor: Colors.primary }]}
+                        onPress={() => Linking.openURL(activeSubOrder.sessionUrl!)}
+                      >
+                        <Text style={styles.planBtnText}>Abrir Página de Pagamento Stripe</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                )}
+
+                {activeSubOrder.paymentMethod === 'SOLANA_USDC' && activeSubOrder.solanaUri && (
+                  <View style={{ alignItems: 'center', gap: 12 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.light.text, textAlign: 'center' }}>
+                      Pague com USDC na rede Solana:
+                    </Text>
+                    <View style={{ backgroundColor: '#fff', padding: 14, borderRadius: 14, borderWidth: 1, borderColor: Colors.light.border }}>
+                      <QRCode value={activeSubOrder.solanaUri} size={190} />
+                    </View>
+                    <TouchableOpacity
+                      style={[styles.planBtn, { width: '100%', backgroundColor: '#9945FF' }]}
+                      onPress={() => openSolanaWalletApp(activeSubOrder.solanaUri!)}
+                    >
+                      <Text style={styles.planBtnText}>Abrir Carteira Solana (Phantom / Solflare)</Text>
+                    </TouchableOpacity>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <ActivityIndicator size="small" color="#10B981" />
+                      <Text style={{ fontSize: 12, color: Colors.light.textSecondary }}>
+                        Monitorando confirmação na Solana Mainnet...
+                      </Text>
+                    </View>
+                  </View>
+                )}
+
+                <TouchableOpacity
+                  style={[styles.planBtn, { backgroundColor: '#10B981', marginTop: 18 }]}
+                  onPress={handleManualVerifySubscription}
+                  disabled={verifyingSubOrder}
+                >
+                  {verifyingSubOrder ? (
+                    <ActivityIndicator color="#fff" size="small" />
+                  ) : (
+                    <Text style={styles.planBtnText}>Já paguei • Verificar e Liberar Agora</Text>
+                  )}
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.modalBtnCancel, { marginTop: 10 }]}
+                  onPress={() => setActiveSubOrder(null)}
+                >
+                  <Text style={styles.modalBtnText}>Escolher outra forma de pagamento</Text>
+                </TouchableOpacity>
+              </ScrollView>
+            ) : checkoutTargetPlan ? (
+              <ScrollView style={{ padding: Spacing.md }} showsVerticalScrollIndicator={false}>
+                <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.light.text, marginBottom: 8 }}>
+                  1. Escolha o ciclo de cobrança:
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 16 }}>
+                  <TouchableOpacity
+                    style={[
+                      styles.planCard,
+                      { flex: 1, marginBottom: 0, padding: 12 },
+                      checkoutCycle === 'MONTHLY' && { borderColor: Colors.primary, backgroundColor: Colors.primary + '10' },
+                    ]}
+                    onPress={() => setCheckoutCycle('MONTHLY')}
+                  >
+                    <Text style={{ fontWeight: '800', fontSize: 13, color: Colors.light.text }}>Mensal</Text>
+                    <Text style={{ fontWeight: '800', fontSize: 16, color: Colors.primary, marginTop: 4 }}>
+                      R$ {PLAN_CATALOG[checkoutTargetPlan].priceMonthly.toFixed(2).replace('.', ',')}
+                    </Text>
+                    <Text style={{ fontSize: 11, color: Colors.light.textMuted }}>por mês</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[
+                      styles.planCard,
+                      { flex: 1, marginBottom: 0, padding: 12 },
+                      checkoutCycle === 'ANNUAL' && { borderColor: '#10B981', backgroundColor: '#10B98112' },
+                    ]}
+                    onPress={() => setCheckoutCycle('ANNUAL')}
+                  >
+                    <Text style={{ fontWeight: '800', fontSize: 13, color: Colors.light.text }}>Anual (2m grátis)</Text>
+                    <Text style={{ fontWeight: '800', fontSize: 16, color: '#10B981', marginTop: 4 }}>
+                      R$ {PLAN_CATALOG[checkoutTargetPlan].priceAnnual.toFixed(2).replace('.', ',')}
+                    </Text>
+                    <Text style={{ fontSize: 11, color: Colors.light.textMuted }}>por ano</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.light.text, marginBottom: 8 }}>
+                  2. Escolha como pagar (liberação automática):
+                </Text>
+                <View style={{ gap: 8, marginBottom: 16 }}>
+                  <TouchableOpacity
+                    style={[styles.langOption, checkoutMethod === 'PIX' && styles.langOptionActive]}
+                    onPress={() => setCheckoutMethod('PIX')}
+                  >
+                    <Text style={[styles.langOptionText, checkoutMethod === 'PIX' && styles.langOptionTextActive]}>
+                      💠 PIX Instantâneo (Mercado Pago) — Libera em segundos
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.langOption, checkoutMethod === 'CARD' && styles.langOptionActive]}
+                    onPress={() => setCheckoutMethod('CARD')}
+                  >
+                    <Text style={[styles.langOptionText, checkoutMethod === 'CARD' && styles.langOptionTextActive]}>
+                      💳 Cartão / Apple Pay / Google Pay (Stripe Recorrente)
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.langOption, checkoutMethod === 'SOLANA_USDC' && styles.langOptionActive]}
+                    onPress={() => setCheckoutMethod('SOLANA_USDC')}
+                  >
+                    <Text style={[styles.langOptionText, checkoutMethod === 'SOLANA_USDC' && styles.langOptionTextActive]}>
+                      🪙 Cripto USDC (Solana Pay) — Confirmação Blockchain
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                <TouchableOpacity
+                  style={[styles.planBtn, { backgroundColor: Colors.primary }]}
+                  onPress={handleStartSubscriptionCheckout}
+                  disabled={planUpgrading}
+                >
+                  {planUpgrading ? (
+                    <ActivityIndicator color="#fff" size="small" />
+                  ) : (
+                    <Text style={styles.planBtnText}>
+                      Continuar para Pagamento ({checkoutMethod === 'PIX' ? 'PIX' : checkoutMethod === 'CARD' ? 'Cartão Stripe' : 'Solana USDC'})
+                    </Text>
+                  )}
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.modalBtnCancel, { marginTop: 10 }]}
+                  onPress={() => setCheckoutTargetPlan(null)}
+                >
+                  <Text style={styles.modalBtnText}>← Voltar aos planos</Text>
+                </TouchableOpacity>
+              </ScrollView>
+            ) : (
+              <ScrollView style={{ padding: Spacing.md }} showsVerticalScrollIndicator={false}>
+                {/* Card FREE */}
+                <View style={[styles.planCard, (subStatus?.plan || user?.plan || 'FREE') === 'FREE' && styles.planCardActive]}>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <View>
+                      <Text style={styles.planName}>FREE</Text>
+                      <Text style={styles.planPrice}>R$ 0 / mês</Text>
+                    </View>
+                    <View style={[styles.planBadge, { backgroundColor: Colors.light.border }]}>
+                      <Text style={[styles.planBadgeText, { color: Colors.light.textMuted }]}>Gratuito</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.planFeature}>✓  15 minutos/mês de tradução de áudio</Text>
+                  <Text style={styles.planFeature}>✓  Mensagens de texto e visualização de MENU</Text>
+                  <Text style={styles.planFeature}>✓  Carteira Multi-Moeda (Moeda Local & Solana/USDC)</Text>
+                  <Text style={styles.planFeature}>✗  Não publica itens no MENU</Text>
+                  <Text style={styles.planFeature}>✗  Sem palavras de destaque</Text>
+                  {(subStatus?.plan || user?.plan || 'FREE') === 'FREE' && (
+                    <View style={[styles.planCurrentBadge, { backgroundColor: Colors.light.surfaceLight }]}>
+                      <Text style={{ color: Colors.light.textMuted, fontWeight: '700', fontSize: 12 }}>Plano Atual</Text>
+                    </View>
+                  )}
+                </View>
+
+                {/* Card PRO */}
+                <View style={[styles.planCard, { borderColor: Colors.secondary }, (subStatus?.plan || user?.plan) === 'PRO' && styles.planCardActivePro]}>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <View>
+                      <Text style={[styles.planName, { color: Colors.secondaryDark }]}>PRO</Text>
+                      <Text style={styles.planPrice}>R$ 59,90/mês <Text style={{ fontSize: 12, color: Colors.light.textMuted }}>ou R$ 599,00/ano</Text></Text>
+                    </View>
+                    <View style={[styles.planBadge, { backgroundColor: Colors.secondary + '20' }]}>
+                      <Text style={[styles.planBadgeText, { color: Colors.secondaryDark }]}>Popular</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.planFeature}>✓  180 minutos/mês (3h) de tradução de áudio (Chat e Ligações)</Text>
+                  <Text style={styles.planFeature}>✓  Vitrine MENU liberada para até 100 itens</Text>
+                  <Text style={styles.planFeature}>✓  Palavras de destaque na busca inclusas</Text>
+                  <Text style={styles.planFeature}>✓  Sem controle de licença por aparelho</Text>
+                  {(subStatus?.plan || user?.plan) === 'PRO' ? (
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
+                      <View style={[styles.planCurrentBadge, { flex: 1, backgroundColor: Colors.secondary + '20' }]}>
+                        <Text style={{ color: Colors.secondaryDark, fontWeight: '700', fontSize: 12 }}>Plano Atual ✓</Text>
+                      </View>
+                      <TouchableOpacity
+                        style={[styles.planBtn, { flex: 1, backgroundColor: Colors.secondary }]}
+                        onPress={() => handleUpgradePlan('PRO')}
+                        disabled={planUpgrading}
+                      >
+                        <Text style={styles.planBtnText}>Renovar</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ) : (
+                    <TouchableOpacity
+                      style={[styles.planBtn, { backgroundColor: Colors.secondary, marginTop: 12 }]}
                       onPress={() => handleUpgradePlan('PRO')}
                       disabled={planUpgrading}
                     >
-                      <Text style={styles.planBtnText}>Renovar</Text>
+                      <Text style={styles.planBtnText}>Assinar PRO (R$ 59,90/mês)</Text>
                     </TouchableOpacity>
-                  </View>
-                ) : (
-                  <TouchableOpacity
-                    style={[styles.planBtn, { backgroundColor: Colors.secondary, marginTop: 12 }]}
-                    onPress={() => handleUpgradePlan('PRO')}
-                    disabled={planUpgrading}
-                  >
-                    {planUpgrading ? <ActivityIndicator color="#fff" size="small" /> : (
-                      <Text style={styles.planBtnText}>Assinar PRO</Text>
-                    )}
-                  </TouchableOpacity>
-                )}
-              </View>
-
-              {/* Card BUSINESS */}
-              <View style={[styles.planCard, { borderColor: Colors.primary }, user?.plan === 'BUSINESS' && styles.planCardActiveB]}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <View>
-                    <Text style={[styles.planName, { color: Colors.primary }]}>BUSINESS (5 Usuários)</Text>
-                    <Text style={styles.planPrice}>R$ 299,90/mês <Text style={{ fontSize: 12, color: Colors.light.textMuted }}>ou R$ 2.999,00/ano</Text></Text>
-                  </View>
-                  <View style={[styles.planBadge, { backgroundColor: Colors.primary + '20' }]}>
-                    <Text style={[styles.planBadgeText, { color: Colors.primary }]}>Recomendado</Text>
-                  </View>
+                  )}
                 </View>
-                <Text style={styles.planFeature}>✓  5 Licenças de Usuários / Atendentes</Text>
-                <Text style={styles.planFeature}>✓  QR Code de Cobrança / Ponto de Venda</Text>
-                <Text style={styles.planFeature}>✓  Bloqueio de Carteira Master no Caixa</Text>
-                <Text style={styles.planFeature}>✓  Publicar ofertas e produtos na Vitrine</Text>
-                <Text style={[styles.planFeature, { color: Colors.primary, fontWeight: '700' }]}>⭐ 90 dias grátis para novos assinantes!</Text>
-                {user?.plan === 'BUSINESS' ? (
-                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
-                    <View style={[styles.planCurrentBadge, { flex: 1, backgroundColor: Colors.primary + '20' }]}>
-                      <Text style={{ color: Colors.primary, fontWeight: '700', fontSize: 12 }}>Plano Atual ✓</Text>
+
+                {/* Card BUSINESS */}
+                <View style={[styles.planCard, { borderColor: Colors.primary }, (subStatus?.plan || user?.plan) === 'BUSINESS' && styles.planCardActiveB]}>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <View>
+                      <Text style={[styles.planName, { color: Colors.primary }]}>BUSINESS</Text>
+                      <Text style={styles.planPrice}>R$ 99,90/mês <Text style={{ fontSize: 12, color: Colors.light.textMuted }}>ou R$ 999,00/ano</Text></Text>
                     </View>
+                    <View style={[styles.planBadge, { backgroundColor: Colors.primary + '20' }]}>
+                      <Text style={[styles.planBadgeText, { color: Colors.primary }]}>Recomendado</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.planFeature}>✓  600 minutos/mês (10h) de tradução de áudio (Chat e Ligações)</Text>
+                  <Text style={styles.planFeature}>✓  Vitrine MENU Ilimitada + Importação em Lote (⚡ Vários Itens)</Text>
+                  <Text style={styles.planFeature}>✓  Palavras de destaque na busca inclusas</Text>
+                  <Text style={styles.planFeature}>✓  QR Code de Ponto de Venda & Cobrança no Chat</Text>
+                  <Text style={styles.planFeature}>✓  Sem controle de licença por aparelho</Text>
+                  {(subStatus?.plan || user?.plan) === 'BUSINESS' ? (
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
+                      <View style={[styles.planCurrentBadge, { flex: 1, backgroundColor: Colors.primary + '20' }]}>
+                        <Text style={{ color: Colors.primary, fontWeight: '700', fontSize: 12 }}>Plano Atual ✓</Text>
+                      </View>
+                      <TouchableOpacity
+                        style={[styles.planBtn, { flex: 1, backgroundColor: Colors.primary }]}
+                        onPress={() => handleUpgradePlan('BUSINESS')}
+                        disabled={planUpgrading}
+                      >
+                        <Text style={styles.planBtnText}>Renovar</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ) : (
                     <TouchableOpacity
-                      style={[styles.planBtn, { flex: 1, backgroundColor: Colors.primary }]}
+                      style={[styles.planBtn, { backgroundColor: Colors.primary, marginTop: 12 }]}
                       onPress={() => handleUpgradePlan('BUSINESS')}
                       disabled={planUpgrading}
                     >
-                      <Text style={styles.planBtnText}>Renovar</Text>
+                      <Text style={styles.planBtnText}>Assinar BUSINESS (R$ 99,90/mês)</Text>
                     </TouchableOpacity>
-                  </View>
-                ) : (
-                  <TouchableOpacity
-                    style={[styles.planBtn, { backgroundColor: Colors.primary, marginTop: 12 }]}
-                    onPress={() => handleUpgradePlan('BUSINESS')}
-                    disabled={planUpgrading}
-                  >
-                    {planUpgrading ? <ActivityIndicator color="#fff" size="small" /> : (
-                      <Text style={styles.planBtnText}>Assinar BUSINESS</Text>
-                    )}
-                  </TouchableOpacity>
-                )}
-              </View>
-
-              {/* Card ENTERPRISE */}
-              <View style={[styles.planCard, { borderColor: '#8B5CF6' }, user?.plan === 'ENTERPRISE' && styles.planCardActiveB]}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <View>
-                    <Text style={[styles.planName, { color: '#8B5CF6' }]}>ENTERPRISE (15 Licenças)</Text>
-                    <Text style={styles.planPrice}>R$ 499,90/mês <Text style={{ fontSize: 12, color: Colors.light.textMuted }}>ou R$ 4.999,00/ano</Text></Text>
-                  </View>
-                  <View style={[styles.planBadge, { backgroundColor: '#8B5CF620' }]}>
-                    <Text style={[styles.planBadgeText, { color: '#8B5CF6' }]}>Corporativo</Text>
-                  </View>
+                  )}
                 </View>
-                <Text style={styles.planFeature}>✓  15 Licenças para Grandes Equipes</Text>
-                <Text style={styles.planFeature}>✓  Suporte Prioritário VIP 24/7</Text>
-                <Text style={styles.planFeature}>✓  Relatórios Analíticos de Vendas e Tradução</Text>
-                <Text style={styles.planFeature}>✓  Integração Customizada de PDV</Text>
-                <Text style={[styles.planFeature, { color: '#8B5CF6', fontWeight: '700' }]}>⭐ 90 dias grátis para novos assinantes!</Text>
-                {user?.plan === 'ENTERPRISE' ? (
-                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
-                    <View style={[styles.planCurrentBadge, { flex: 1, backgroundColor: '#8B5CF620' }]}>
-                      <Text style={{ color: '#8B5CF6', fontWeight: '700', fontSize: 12 }}>Plano Atual ✓</Text>
-                    </View>
-                    <TouchableOpacity
-                      style={[styles.planBtn, { flex: 1, backgroundColor: '#8B5CF6' }]}
-                      onPress={() => handleUpgradePlan('ENTERPRISE')}
-                      disabled={planUpgrading}
-                    >
-                      <Text style={styles.planBtnText}>Renovar</Text>
-                    </TouchableOpacity>
-                  </View>
-                ) : (
-                  <TouchableOpacity
-                    style={[styles.planBtn, { backgroundColor: '#8B5CF6', marginTop: 12 }]}
-                    onPress={() => handleUpgradePlan('ENTERPRISE')}
-                    disabled={planUpgrading}
-                  >
-                    {planUpgrading ? <ActivityIndicator color="#fff" size="small" /> : (
-                      <Text style={styles.planBtnText}>Assinar ENTERPRISE</Text>
-                    )}
-                  </TouchableOpacity>
-                )}
-              </View>
 
-              <View style={{ height: 8 }} />
-            </ScrollView>
+                <View style={{ height: 8 }} />
+              </ScrollView>
+            )}
 
             {/* Fechar */}
             <View style={{ padding: Spacing.md, borderTopWidth: 1, borderTopColor: Colors.light.border }}>
-              <TouchableOpacity style={styles.modalBtnCancel} onPress={() => setPlanModal(false)}>
+              <TouchableOpacity
+                style={styles.modalBtnCancel}
+                onPress={() => { setPlanModal(false); setCheckoutTargetPlan(null); setActiveSubOrder(null); }}
+              >
                 <Text style={[styles.modalBtnText, { textAlign: 'center' }]}>Fechar</Text>
               </TouchableOpacity>
             </View>

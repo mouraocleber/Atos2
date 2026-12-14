@@ -47,8 +47,15 @@ interface User {
   preferredLanguage?: string;
   isSearchable?: boolean;
   voiceGender?: 'male' | 'female' | 'auto';
-  plan?: 'FREE' | 'PRO' | 'BUSINESS' | 'ENTERPRISE';
+  plan?: 'FREE' | 'PRO' | 'BUSINESS';
   planExpiresAt?: Date;
+  audioSecondsUsed?: number;
+  audioSecondsLimit?: number;
+  audioSecondsRemaining?: number;
+  menuItemsCount?: number;
+  menuMaxItems?: number | null;
+  allowBulkImport?: boolean;
+  allowKeywords?: boolean;
   isEmailVerified?: boolean;
   isPhoneVerified?: boolean;
   pixKey?: string;
